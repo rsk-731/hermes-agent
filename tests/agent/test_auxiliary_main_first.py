@@ -215,13 +215,51 @@ class TestResolveVisionMainFirst:
         assert mock_resolve.call_args.args[1] == "anthropic/claude-sonnet-4.6"
         assert mock_resolve.call_args.kwargs.get("is_vision") is True
 
-    def test_session_override_falls_back_to_configured_main_vision(self):
-        """A text-only session override must not hide configured main vision.
+    def test_session_kimi_k3_uses_native_vision(self):
+        """A Kimi K3 session keeps auxiliary vision on its native endpoint."""
+        kimi_client = MagicMock()
 
-        T3 can switch one ACP session from the configured OpenAI Codex model
-        to Kimi Coding. Kimi's coding endpoint has no vision input, but the
-        configured Codex provider remains a valid auxiliary vision backend.
-        """
+        with patch(
+            "agent.auxiliary_client._read_main_provider",
+            return_value="openai-codex",
+        ), patch(
+            "agent.auxiliary_client._read_main_model",
+            return_value="gpt-5.6-sol",
+        ), patch(
+            "agent.auxiliary_client._resolve_task_provider_model",
+            return_value=("auto", None, None, None, None),
+        ), patch(
+            "agent.auxiliary_client._resolve_provider_vision_default",
+            return_value=None,
+        ), patch(
+            "agent.auxiliary_client._main_model_supports_vision",
+            return_value=True,
+        ), patch(
+            "agent.auxiliary_client.resolve_provider_client",
+            return_value=(kimi_client, "kimi-k3"),
+        ) as mock_resolve:
+            from agent.auxiliary_client import resolve_vision_provider_client
+
+            provider, client, model = resolve_vision_provider_client(
+                provider="auto",
+                main_runtime={"provider": "kimi-coding", "model": "kimi-k3"},
+            )
+
+        assert provider == "kimi-coding"
+        assert client is kimi_client
+        assert model == "kimi-k3"
+        mock_resolve.assert_called_once_with(
+            "kimi-coding",
+            "kimi-k3",
+            api_mode=None,
+            explicit_base_url=None,
+            explicit_api_key=None,
+            main_runtime={"provider": "kimi-coding", "model": "kimi-k3"},
+            is_vision=True,
+        )
+
+    def test_unavailable_session_provider_falls_back_to_configured_main_vision(self):
+        """An unavailable session provider must not hide configured vision."""
         configured_client = MagicMock()
 
         def fake_resolve(provider, model=None, **kwargs):

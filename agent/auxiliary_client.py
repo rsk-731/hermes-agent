@@ -776,21 +776,6 @@ def _resolve_provider_vision_default(provider: str) -> Optional[str]:
     except Exception:
         return None
 
-# Providers whose endpoint does not accept image input, even though the
-# provider's broader ecosystem has vision models available elsewhere.  When
-# `auxiliary.vision.provider: auto` sees one of these as the main provider,
-# it must skip straight to the aggregator chain instead of returning a client
-# that will 404 on every vision request.
-#
-# kimi-coding / kimi-coding-cn: the Kimi Coding Plan routes through
-# api.kimi.com/coding (Anthropic Messages wire) which Kimi's own docs
-# describe as having no image_in capability. Vision lives on the separate
-# Kimi Platform (api.moonshot.ai, OpenAI-wire, pay-as-you-go).  See #17076.
-_PROVIDERS_WITHOUT_VISION: frozenset = frozenset({
-    "kimi-coding",
-    "kimi-coding-cn",
-})
-
 # OpenRouter app attribution headers (base — always sent).
 # `X-Title` is the canonical attribution header OpenRouter's dashboard
 # reads; the previous `X-OpenRouter-Title` label was not recognized there.
@@ -6751,8 +6736,8 @@ def resolve_vision_provider_client(
         main_model = str(runtime.get("model") or _read_main_model())
         if main_provider.strip().lower() == "moa":
             # MoA virtual provider: main_model is a preset NAME, and every
-            # capability probe below (_PROVIDERS_WITHOUT_VISION,
-            # _main_model_supports_vision, _resolve_provider_vision_default)
+            # capability probe below (_main_model_supports_vision,
+            # _resolve_provider_vision_default)
             # would run against a provider/model pair that doesn't exist on
             # any wire. Unwrap to the preset's aggregator slot first so the
             # checks and the eventual client target the real acting model.
@@ -6792,19 +6777,6 @@ def resolve_vision_provider_client(
                         main_provider, default_model or resolved_model or main_model,
                     )
                     return _finalize(main_provider, sync_client, default_model)
-            elif main_provider in _PROVIDERS_WITHOUT_VISION:
-                # Kimi Coding Plan's /coding endpoint (Anthropic Messages wire)
-                # does not accept image input — Kimi's own docs say "Current
-                # model does not support image input, switch to a model with
-                # image_in capability" and vision lives on the separate Kimi
-                # Platform (api.moonshot.ai). Skip the main provider and fall
-                # through to the aggregator chain instead of returning a
-                # client that will 404 on every vision request (#17076).
-                logger.debug(
-                    "Vision auto-detect: skipping main provider %s (no "
-                    "vision support) — falling through to aggregator chain",
-                    main_provider,
-                )
             elif not _main_model_supports_vision(main_provider, vision_model):
                 # The main model is known to be text-only (e.g. DeepSeek V4,
                 # gpt-oss-120b without vision). Building a client and sending
@@ -6812,9 +6784,8 @@ def resolve_vision_provider_client(
                 # ``unknown variant `image_url`, expected `text``` (#31179).
                 # Fall through to the aggregator chain instead.
                 #
-                # Only log the provider name (not the model) — mirrors the
-                # sibling _PROVIDERS_WITHOUT_VISION branch above, and avoids
-                # CodeQL py/clear-text-logging-sensitive-data heuristic false
+                # Only log the provider name (not the model) to avoid CodeQL
+                # py/clear-text-logging-sensitive-data heuristic false
                 # positives on multi-value interpolations.
                 logger.debug(
                     "Vision auto-detect: skipping main provider %s "
@@ -6869,16 +6840,15 @@ def resolve_vision_provider_client(
 
         # A session-scoped provider override must not hide the user's
         # configured main provider. ACP clients such as T3 can switch one
-        # session to a text-only endpoint (for example Kimi Coding) while the
-        # globally configured OpenAI Codex runtime remains available for
-        # auxiliary vision. Try that configured provider before paid or
-        # separately-authenticated aggregator fallbacks.
+        # session to a provider that is unavailable for auxiliary work while
+        # the globally configured runtime remains available for vision. Try
+        # that configured provider before paid or separately-authenticated
+        # aggregator fallbacks.
         configured_provider = _normalize_vision_provider(_read_main_provider())
         configured_model = str(_read_main_model() or "").strip()
         if (
             configured_provider
             and configured_provider not in {"auto", "", "moa", main_provider}
-            and configured_provider not in _PROVIDERS_WITHOUT_VISION
         ):
             configured_default = _resolve_provider_vision_default(configured_provider)
             configured_vision_model = configured_default or configured_model
