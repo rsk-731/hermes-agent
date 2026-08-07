@@ -6867,6 +6867,48 @@ def resolve_vision_provider_client(
                     return _finalize(
                         main_provider, rpc_client, rpc_model or vision_model)
 
+        # A session-scoped provider override must not hide the user's
+        # configured main provider. ACP clients such as T3 can switch one
+        # session to a text-only endpoint (for example Kimi Coding) while the
+        # globally configured OpenAI Codex runtime remains available for
+        # auxiliary vision. Try that configured provider before paid or
+        # separately-authenticated aggregator fallbacks.
+        configured_provider = _normalize_vision_provider(_read_main_provider())
+        configured_model = str(_read_main_model() or "").strip()
+        if (
+            configured_provider
+            and configured_provider not in {"auto", "", "moa", main_provider}
+            and configured_provider not in _PROVIDERS_WITHOUT_VISION
+        ):
+            configured_default = _resolve_provider_vision_default(configured_provider)
+            configured_vision_model = configured_default or configured_model
+            if _main_model_supports_vision(
+                configured_provider, configured_vision_model
+            ):
+                configured_client, configured_resolved_model = (
+                    _resolve_strict_vision_backend(
+                        configured_provider, configured_vision_model
+                    )
+                )
+                if configured_client is None:
+                    configured_client, configured_resolved_model = (
+                        resolve_provider_client(
+                            configured_provider,
+                            configured_vision_model,
+                            is_vision=True,
+                        )
+                    )
+                if configured_client is not None:
+                    logger.info(
+                        "Vision auto-detect: using configured provider %s",
+                        configured_provider,
+                    )
+                    return _finalize(
+                        configured_provider,
+                        configured_client,
+                        configured_resolved_model or configured_vision_model,
+                    )
+
         # Fall back through aggregators (uses their dedicated vision model,
         # not the user's main model) when main provider has no client.
         for candidate in _VISION_AUTO_PROVIDER_ORDER:

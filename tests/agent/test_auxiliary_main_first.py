@@ -215,6 +215,58 @@ class TestResolveVisionMainFirst:
         assert mock_resolve.call_args.args[1] == "anthropic/claude-sonnet-4.6"
         assert mock_resolve.call_args.kwargs.get("is_vision") is True
 
+    def test_session_override_falls_back_to_configured_main_vision(self):
+        """A text-only session override must not hide configured main vision.
+
+        T3 can switch one ACP session from the configured OpenAI Codex model
+        to Kimi Coding. Kimi's coding endpoint has no vision input, but the
+        configured Codex provider remains a valid auxiliary vision backend.
+        """
+        configured_client = MagicMock()
+
+        def fake_resolve(provider, model=None, **kwargs):
+            if provider == "openai-codex":
+                return configured_client, model
+            return None, None
+
+        def fake_strict(provider, model=None):
+            if provider == "openai-codex":
+                return configured_client, model
+            return None, None
+
+        with patch(
+            "agent.auxiliary_client._read_main_provider",
+            return_value="openai-codex",
+        ), patch(
+            "agent.auxiliary_client._read_main_model",
+            return_value="gpt-5.6-sol",
+        ), patch(
+            "agent.auxiliary_client._resolve_task_provider_model",
+            return_value=("auto", None, None, None, None),
+        ), patch(
+            "agent.auxiliary_client._resolve_provider_vision_default",
+            return_value=None,
+        ), patch(
+            "agent.auxiliary_client._main_model_supports_vision",
+            return_value=True,
+        ), patch(
+            "agent.auxiliary_client._resolve_strict_vision_backend",
+            side_effect=fake_strict,
+        ), patch(
+            "agent.auxiliary_client.resolve_provider_client",
+            side_effect=fake_resolve,
+        ):
+            from agent.auxiliary_client import resolve_vision_provider_client
+
+            provider, client, model = resolve_vision_provider_client(
+                provider="auto",
+                main_runtime={"provider": "kimi-coding", "model": "kimi-k3"},
+            )
+
+        assert provider == "openai-codex"
+        assert client is configured_client
+        assert model == "gpt-5.6-sol"
+
 
 
 
