@@ -507,7 +507,25 @@ def _image_block_to_openai_part(block: ImageContentBlock) -> dict[str, Any] | No
     mime_type = str(getattr(block, "mime_type", "") or "image/png").strip() or "image/png"
 
     if data:
-        url = data if data.startswith("data:") else f"data:{mime_type};base64,{data}"
+        encoded = data
+        if data.startswith("data:"):
+            header, separator, encoded = data.partition(",")
+            if not separator or ";base64" not in header.lower():
+                return None
+            declared = header[5:].split(";", 1)[0].strip()
+            if declared:
+                mime_type = declared
+        try:
+            raw = base64.b64decode(encoded, validate=True)
+        except Exception:
+            return None
+        from agent.image_routing import normalize_image_bytes_for_provider
+
+        normalized = normalize_image_bytes_for_provider(raw, mime_type)
+        if normalized is None:
+            return None
+        raw, mime_type = normalized
+        url = _image_data_url(raw, mime_type)
     elif uri:
         url = uri
     else:

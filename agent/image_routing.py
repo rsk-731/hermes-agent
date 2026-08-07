@@ -588,6 +588,20 @@ _UNIVERSALLY_SUPPORTED_MIMES = frozenset({
 })
 
 
+def _register_optional_image_decoders() -> None:
+    """Register wheel-backed Pillow decoders when installed."""
+    try:
+        import pillow_heif  # type: ignore
+
+        pillow_heif.register_heif_opener()
+    except Exception:
+        pass
+    try:
+        import pillow_avif  # type: ignore  # noqa: F401
+    except Exception:
+        pass
+
+
 def _transcode_to_png(raw: bytes) -> Optional[bytes]:
     """Decode arbitrary image bytes with Pillow and re-encode as PNG.
 
@@ -609,18 +623,11 @@ def _transcode_to_png(raw: bytes) -> Optional[bytes]:
             "(and `pillow-heif` / `pillow-avif-plugin` for those formats)."
         )
         return None
+
+
     # Optional plugin registration. Silent on failure: an unsupported
     # format will just fall through to Image.open raising below.
-    try:
-        import pillow_heif  # type: ignore
-
-        pillow_heif.register_heif_opener()
-    except Exception:
-        pass
-    try:
-        import pillow_avif  # type: ignore  # noqa: F401  -- registers AVIF on import
-    except Exception:
-        pass
+    _register_optional_image_decoders()
     try:
         from io import BytesIO
 
@@ -638,6 +645,55 @@ def _transcode_to_png(raw: bytes) -> Optional[bytes]:
             "image_routing: Pillow could not transcode image to PNG -- %s", exc
         )
         return None
+
+
+def _transcode_photo_to_jpeg(raw: bytes) -> Optional[bytes]:
+    """Decode a camera image and produce a compact provider-safe JPEG."""
+    try:
+        from io import BytesIO
+        from PIL import Image, ImageOps
+    except ImportError:
+        return None
+    _register_optional_image_decoders()
+    try:
+        with Image.open(BytesIO(raw)) as source:
+            image = ImageOps.exif_transpose(source)
+            if image.mode != "RGB":
+                image = image.convert("RGB")
+            buf = BytesIO()
+            image.save(buf, format="JPEG", quality=90, optimize=True)
+            return buf.getvalue()
+    except Exception as exc:
+        logger.info("image_routing: Pillow could not transcode photo to JPEG -- %s", exc)
+        return None
+
+
+def normalize_image_bytes_for_provider(
+    raw: bytes,
+    declared_mime: Optional[str] = None,
+) -> Optional[Tuple[bytes, str]]:
+    """Return provider-safe image bytes and MIME, transcoding when needed.
+
+    Magic-byte sniffing is authoritative. HEIC/HEIF, AVIF, BMP, TIFF and
+    other non-universal formats are converted to PNG through the same Pillow
+    path used for local image attachments.
+    """
+    mime = _sniff_mime_from_bytes(raw)
+    if not mime:
+        normalized_declared = str(declared_mime or "").split(";", 1)[0].strip().lower()
+        mime = normalized_declared if normalized_declared.startswith("image/") else None
+    if not mime:
+        return None
+    if mime in _UNIVERSALLY_SUPPORTED_MIMES:
+        return raw, mime
+    if mime in {"image/heic", "image/heif"}:
+        jpeg = _transcode_photo_to_jpeg(raw)
+        if jpeg is not None:
+            return jpeg, "image/jpeg"
+    transcoded = _transcode_to_png(raw)
+    if transcoded is None:
+        return None
+    return transcoded, "image/png"
 
 
 def _guess_mime(path: Path, raw: Optional[bytes] = None) -> str:
@@ -705,22 +761,24 @@ def _file_to_data_url(path: Path) -> Optional[str]:
         logger.warning("image_routing: failed to read %s — %s", path, exc)
         return None
     mime = _guess_mime(path, raw=raw)
-    if mime not in _UNIVERSALLY_SUPPORTED_MIMES:
-        transcoded = _transcode_to_png(raw)
-        if transcoded is None:
+    normalized = normalize_image_bytes_for_provider(raw, mime)
+    if normalized is None:
+        if mime not in _UNIVERSALLY_SUPPORTED_MIMES:
             logger.warning(
                 "image_routing: %s is %s which is not accepted by all major "
                 "vision providers and could not be transcoded to PNG; "
                 "skipping this attachment.",
                 path, mime,
             )
-            return None
+        return None
+    normalized_raw, normalized_mime = normalized
+    if normalized_mime != mime:
         logger.info(
             "image_routing: transcoded %s (%s) -> image/png for provider compatibility",
             path.name, mime,
         )
-        raw = transcoded
-        mime = "image/png"
+    raw = normalized_raw
+    mime = normalized_mime
     b64 = base64.b64encode(raw).decode("ascii")
     return f"data:{mime};base64,{b64}"
 

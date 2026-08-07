@@ -1,6 +1,7 @@
 """Tests for acp_adapter.server — HermesACPAgent ACP server."""
 
 import asyncio
+import base64
 import os
 from types import SimpleNamespace
 from unittest.mock import MagicMock, AsyncMock, patch
@@ -34,12 +35,14 @@ from acp.schema import (
     ToolCallStart,
     UsageUpdate,
     UserMessageChunk,
+    ImageContentBlock,
 )
 from acp_adapter.auth import TERMINAL_SETUP_AUTH_METHOD_ID
 from acp_adapter.server import (
     ACP_MAX_MODELS_PER_PROVIDER,
     HermesACPAgent,
     HERMES_VERSION,
+    _image_block_to_openai_part,
 )
 from acp_adapter.session import SessionManager
 from hermes_state import SessionDB
@@ -55,6 +58,29 @@ def mock_manager():
 def agent(mock_manager):
     """HermesACPAgent backed by a mock session manager."""
     return HermesACPAgent(session_manager=mock_manager)
+
+
+def test_acp_image_block_normalizes_nonstandard_image_bytes(monkeypatch):
+    raw_heic = b"\x00\x00\x00\x18ftypheic" + b"fixture"
+    jpeg = b"\xff\xd8\xffnormalized\xff\xd9"
+    monkeypatch.setattr(
+        "agent.image_routing.normalize_image_bytes_for_provider",
+        lambda raw, declared_mime=None: (jpeg, "image/jpeg")
+        if raw == raw_heic and declared_mime == "image/heic"
+        else None,
+    )
+
+    part = _image_block_to_openai_part(
+        ImageContentBlock(
+            type="image",
+            data=base64.b64encode(raw_heic).decode("ascii"),
+            mime_type="image/heic",
+        )
+    )
+
+    assert part is not None
+    assert part["image_url"]["url"].startswith("data:image/jpeg;base64,")
+    assert base64.b64decode(part["image_url"]["url"].split(",", 1)[1]) == jpeg
 
 
 @pytest.mark.asyncio
