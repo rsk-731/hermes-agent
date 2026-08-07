@@ -31,6 +31,7 @@ else:
 
 import argparse
 import asyncio
+import json
 import logging
 import os
 import sys
@@ -126,6 +127,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Verify ACP dependencies and adapter imports, then exit",
     )
     parser.add_argument(
+        "--models-json",
+        action="store_true",
+        help="Print the ACP model catalog with capabilities as JSON, then exit",
+    )
+    parser.add_argument(
         "--setup",
         action="store_true",
         help="Run interactive Hermes provider/model setup for ACP terminal auth",
@@ -158,6 +164,25 @@ def _run_check() -> None:
     from acp_adapter.server import HermesACPAgent  # noqa: F401
 
     print("Hermes ACP check OK")
+
+
+def _run_models_json() -> None:
+    """Emit the same authenticated model inventory used by ACP session/new."""
+    from hermes_cli.inventory import build_models_payload, load_picker_context
+
+    payload = build_models_payload(
+        load_picker_context(),
+        explicit_only=True,
+        include_unconfigured=False,
+        picker_hints=False,
+        canonical_order=True,
+        pricing=False,
+        capabilities=True,
+        refresh=False,
+        probe_custom_providers=False,
+        probe_current_custom_provider=False,
+    )
+    print(json.dumps(payload, separators=(",", ":")))
 
 
 def _run_setup() -> None:
@@ -223,6 +248,10 @@ def main(argv: list[str] | None = None) -> None:
         return
     if args.check:
         _run_check()
+        return
+    if args.models_json:
+        _load_env()
+        _run_models_json()
         return
     if args.setup:
         _run_setup()

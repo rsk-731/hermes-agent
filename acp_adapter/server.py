@@ -25,6 +25,7 @@ from acp.schema import (
     AvailableCommandsUpdate,
     BlobResourceContents,
     ClientCapabilities,
+    ConfigOptionUpdate,
     EmbeddedResourceContentBlock,
     ForkSessionResponse,
     ImageContentBlock,
@@ -54,6 +55,9 @@ from acp.schema import (
     SessionModelState,
     SessionResumeCapabilities,
     SessionInfo,
+    SessionConfigOptionBoolean,
+    SessionConfigOptionSelect,
+    SessionConfigSelectOption,
     TextContentBlock,
     TextResourceContents,
     UnstructuredCommandInput,
@@ -633,6 +637,19 @@ class HermesACPAgent(acp.Agent):
     _EDIT_APPROVAL_POLICY_TO_MODE = {
         value: key for key, value in _MODE_TO_EDIT_APPROVAL_POLICY.items()
     }
+    _REASONING_EFFORT_CONFIG_ID = "reasoning_effort"
+    _FAST_CONFIG_ID = "fast"
+    _REASONING_EFFORT_VALUES = (
+        "default",
+        "none",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra",
+    )
 
     def __init__(self, session_manager: SessionManager | None = None):
         super().__init__()
@@ -818,6 +835,67 @@ class HermesACPAgent(acp.Agent):
         return SessionModelState(
             available_models=[ModelInfo(model_id=fallback_choice, name=model)],
             current_model_id=fallback_choice,
+        )
+
+    def _build_config_options(self, state: SessionState) -> list:
+        """Expose session-scoped runtime controls through standard ACP options."""
+        from hermes_cli.models import model_supports_fast_mode
+
+        options = [
+            SessionConfigOptionSelect(
+                type="select",
+                id=self._REASONING_EFFORT_CONFIG_ID,
+                name="Reasoning effort",
+                description="Use the Hermes default or override reasoning for this session.",
+                category="thought_level",
+                current_value=state.reasoning_effort,
+                options=[
+                    SessionConfigSelectOption(
+                        value=value,
+                        name="Default" if value == "default" else value.capitalize(),
+                    )
+                    for value in self._REASONING_EFFORT_VALUES
+                ],
+            )
+        ]
+        model = str(state.model or getattr(state.agent, "model", "") or "")
+        if model_supports_fast_mode(model):
+            options.append(
+                SessionConfigOptionBoolean(
+                    type="boolean",
+                    id=self._FAST_CONFIG_ID,
+                    name="Fast",
+                    description="Use the provider's priority service tier for this session.",
+                    category="model_config",
+                    current_value=state.fast,
+                )
+            )
+        return options
+
+    async def _send_config_options_update(self, state: SessionState) -> None:
+        if self._conn is None:
+            return
+        try:
+            await self._conn.session_update(
+                state.session_id,
+                ConfigOptionUpdate(config_options=self._build_config_options(state)),
+            )
+        except Exception:
+            logger.debug("Failed to publish ACP config options", exc_info=True)
+
+    def _rebuild_session_agent(self, state: SessionState, *, provider: str | None = None) -> None:
+        current_provider = getattr(state.agent, "provider", None)
+        requested_provider = provider or current_provider
+        provider_changed = bool(current_provider and requested_provider != current_provider)
+        state.agent = self.session_manager._make_agent(
+            session_id=state.session_id,
+            cwd=state.cwd,
+            model=state.model,
+            requested_provider=requested_provider,
+            base_url=None if provider_changed else getattr(state.agent, "base_url", None),
+            api_mode=None if provider_changed else getattr(state.agent, "api_mode", None),
+            reasoning_effort=state.reasoning_effort,
+            fast=state.fast,
         )
 
     @staticmethod
@@ -1448,6 +1526,7 @@ class HermesACPAgent(acp.Agent):
             session_id=state.session_id,
             models=self._build_model_state(state),
             modes=self._session_modes(state),
+            config_options=self._build_config_options(state),
             field_meta=self._provenance_meta(
                 state.session_id, getattr(state.agent, "session_id", state.session_id)
             ),
@@ -1496,6 +1575,7 @@ class HermesACPAgent(acp.Agent):
         return LoadSessionResponse(
             models=self._build_model_state(state),
             modes=self._session_modes(state),
+            config_options=self._build_config_options(state),
             field_meta=self._provenance_meta(
                 session_id, getattr(state.agent, "session_id", session_id)
             ),
@@ -1532,6 +1612,7 @@ class HermesACPAgent(acp.Agent):
         return ResumeSessionResponse(
             models=self._build_model_state(state),
             modes=self._session_modes(state),
+            config_options=self._build_config_options(state),
             field_meta=self._provenance_meta(
                 state.session_id, getattr(state.agent, "session_id", state.session_id)
             ),
@@ -1576,6 +1657,7 @@ class HermesACPAgent(acp.Agent):
             session_id=new_id,
             models=self._build_model_state(state) if state is not None else None,
             modes=self._session_modes(state) if state is not None else None,
+            config_options=self._build_config_options(state) if state is not None else None,
         )
 
     async def list_sessions(
@@ -2449,18 +2531,13 @@ class HermesACPAgent(acp.Agent):
                 current_provider or "openrouter",
             )
             state.model = resolved_model
-            provider_changed = bool(current_provider and requested_provider != current_provider)
-            current_base_url = None if provider_changed else getattr(state.agent, "base_url", None)
-            current_api_mode = None if provider_changed else getattr(state.agent, "api_mode", None)
-            state.agent = self.session_manager._make_agent(
-                session_id=session_id,
-                cwd=state.cwd,
-                model=resolved_model,
-                requested_provider=requested_provider,
-                base_url=current_base_url,
-                api_mode=current_api_mode,
-            )
+            from hermes_cli.models import model_supports_fast_mode
+
+            if state.fast and not model_supports_fast_mode(resolved_model):
+                state.fast = False
+            self._rebuild_session_agent(state, provider=requested_provider)
             self.session_manager.save_session(session_id)
+            await self._send_config_options_update(state)
             logger.info(
                 "Session %s: model switched to %s via provider %s",
                 session_id,
@@ -2488,7 +2565,7 @@ class HermesACPAgent(acp.Agent):
         return SetSessionModeResponse()
 
     async def set_config_option(
-        self, config_id: str, session_id: str, value: str, **kwargs: Any
+        self, config_id: str, session_id: str, value: Any, **kwargs: Any
     ) -> SetSessionConfigOptionResponse | None:
         """Accept ACP config option updates even when Hermes has no typed ACP config surface yet."""
         state = self.session_manager.get_session(session_id)
@@ -2496,9 +2573,23 @@ class HermesACPAgent(acp.Agent):
             logger.warning("Session %s: config update requested for missing session", session_id)
             return None
 
-        if str(config_id) == self._EDIT_APPROVAL_POLICY_CONFIG_ID:
+        normalized_id = str(config_id)
+        if normalized_id == self._EDIT_APPROVAL_POLICY_CONFIG_ID:
             mode = self._EDIT_APPROVAL_POLICY_TO_MODE.get(str(value), self._MODE_DEFAULT)
             setattr(state, "mode", mode)
+        elif normalized_id == self._REASONING_EFFORT_CONFIG_ID:
+            normalized_effort = str(value or "default").strip().lower()
+            if normalized_effort not in self._REASONING_EFFORT_VALUES:
+                normalized_effort = "default"
+            state.reasoning_effort = normalized_effort
+            self._rebuild_session_agent(state)
+        elif normalized_id == self._FAST_CONFIG_ID:
+            from hermes_cli.models import model_supports_fast_mode
+
+            requested_fast = value if isinstance(value, bool) else str(value).lower() == "true"
+            model = str(state.model or getattr(state.agent, "model", "") or "")
+            state.fast = bool(requested_fast and model_supports_fast_mode(model))
+            self._rebuild_session_agent(state)
         else:
             options = getattr(state, "config_options", None)
             if not isinstance(options, dict):
@@ -2507,4 +2598,4 @@ class HermesACPAgent(acp.Agent):
             setattr(state, "config_options", options)
         self.session_manager.save_session(session_id)
         logger.info("Session %s: config option %s updated", session_id, config_id)
-        return SetSessionConfigOptionResponse(config_options=[])
+        return SetSessionConfigOptionResponse(config_options=self._build_config_options(state))

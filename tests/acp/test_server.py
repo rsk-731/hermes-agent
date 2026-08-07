@@ -58,10 +58,13 @@ def agent(mock_manager):
 
 
 @pytest.mark.asyncio
-async def test_new_session_exposes_edit_approvals_as_modes_not_config_options(agent):
+async def test_new_session_exposes_runtime_options_and_edit_approvals_as_modes(agent):
     resp = await agent.new_session(cwd="/tmp")
 
-    assert resp.config_options is None
+    assert [(option.id, option.type) for option in resp.config_options] == [
+        ("reasoning_effort", "select")
+    ]
+    assert resp.config_options[0].current_value == "default"
     assert isinstance(resp.modes, SessionModeState)
     assert resp.modes.current_mode_id == "default"
     assert [(mode.id, mode.name) for mode in resp.modes.available_modes] == [
@@ -72,7 +75,7 @@ async def test_new_session_exposes_edit_approvals_as_modes_not_config_options(ag
 
 
 @pytest.mark.asyncio
-async def test_set_config_option_persists_edit_approval_policy_without_advertising_config(agent):
+async def test_set_config_option_persists_edit_approval_policy(agent):
     resp = await agent.new_session(cwd="/tmp")
     update = await agent.set_config_option(
         "edit_approval_policy",
@@ -82,8 +85,64 @@ async def test_set_config_option_persists_edit_approval_policy_without_advertisi
     state = agent.session_manager.get_session(resp.session_id)
 
     assert isinstance(update, SetSessionConfigOptionResponse)
-    assert update.config_options == []
+    assert [option.id for option in update.config_options] == ["reasoning_effort"]
     assert getattr(state, "mode", None) == "accept_edits"
+
+
+@pytest.mark.asyncio
+async def test_reasoning_and_fast_options_rebuild_session_agent(agent, monkeypatch):
+    resp = await agent.new_session(cwd="/tmp")
+    state = agent.session_manager.get_session(resp.session_id)
+    state.model = "claude-opus-4-6"
+    captured = []
+
+    def rebuild(**kwargs):
+        captured.append(kwargs)
+        return SimpleNamespace(
+            model=kwargs["model"],
+            provider=kwargs.get("requested_provider"),
+            base_url=None,
+            api_mode=None,
+        )
+
+    monkeypatch.setattr(agent.session_manager, "_make_agent", rebuild)
+
+    reasoning = await agent.set_config_option("reasoning_effort", resp.session_id, "high")
+    fast = await agent.set_config_option("fast", resp.session_id, True)
+
+    assert state.reasoning_effort == "high"
+    assert state.fast is True
+    assert captured[-1]["reasoning_effort"] == "high"
+    assert captured[-1]["fast"] is True
+    assert [option.id for option in fast.config_options] == ["reasoning_effort", "fast"]
+    assert reasoning.config_options[0].current_value == "high"
+
+
+@pytest.mark.asyncio
+async def test_model_switch_clears_fast_when_target_does_not_support_it(agent, monkeypatch):
+    resp = await agent.new_session(cwd="/tmp")
+    state = agent.session_manager.get_session(resp.session_id)
+    state.fast = True
+    state.model = "claude-opus-4-6"
+    monkeypatch.setattr(
+        agent.session_manager,
+        "_make_agent",
+        lambda **kwargs: SimpleNamespace(
+            model=kwargs["model"],
+            provider=kwargs.get("requested_provider"),
+            base_url=None,
+            api_mode=None,
+        ),
+    )
+    monkeypatch.setattr(
+        agent,
+        "_resolve_model_selection",
+        lambda model_id, provider: ("openai-codex", "gpt-5.3-codex"),
+    )
+
+    await agent.set_session_model("openai-codex:gpt-5.3-codex", resp.session_id)
+
+    assert state.fast is False
 
 
 # ---------------------------------------------------------------------------
@@ -390,7 +449,9 @@ class TestSessionConfiguration:
         )
 
         assert mode_result == {}
-        assert config_result["configOptions"] == []
+        assert [option["id"] for option in config_result["configOptions"]] == [
+            "reasoning_effort"
+        ]
 
 
 

@@ -163,6 +163,8 @@ class SessionState:
     agent: Any  # AIAgent instance
     cwd: str = "."
     model: str = ""
+    reasoning_effort: str = "default"
+    fast: bool = False
     history: List[Dict[str, Any]] = field(default_factory=list)
     cancel_event: Any = None  # threading.Event
     is_running: bool = False
@@ -253,12 +255,16 @@ class SessionManager:
             session_id=new_id,
             cwd=cwd,
             model=original.model or None,
+            reasoning_effort=original.reasoning_effort,
+            fast=original.fast,
         )
         state = SessionState(
             session_id=new_id,
             agent=agent,
             cwd=cwd,
             model=getattr(agent, "model", original.model) or original.model,
+            reasoning_effort=original.reasoning_effort,
+            fast=original.fast,
             history=copy.deepcopy(original.history),
             cancel_event=threading.Event(),
         )
@@ -421,7 +427,11 @@ class SessionManager:
 
         # Ensure model is a plain string (not a MagicMock or other proxy).
         model_str = str(state.model) if state.model else None
-        session_meta = {"cwd": state.cwd}
+        session_meta = {
+            "cwd": state.cwd,
+            "reasoning_effort": state.reasoning_effort,
+            "fast": state.fast,
+        }
         provider = getattr(state.agent, "provider", None)
         base_url = getattr(state.agent, "base_url", None)
         api_mode = getattr(state.agent, "api_mode", None)
@@ -521,6 +531,8 @@ class SessionManager:
         requested_provider = row.get("billing_provider")
         restored_base_url = row.get("billing_base_url")
         restored_api_mode = None
+        reasoning_effort = "default"
+        fast = False
         mc = row.get("model_config")
         if mc:
             try:
@@ -530,6 +542,8 @@ class SessionManager:
                     requested_provider = meta.get("provider") or requested_provider
                     restored_base_url = meta.get("base_url") or restored_base_url
                     restored_api_mode = meta.get("api_mode") or restored_api_mode
+                    reasoning_effort = str(meta.get("reasoning_effort") or "default")
+                    fast = bool(meta.get("fast", False))
             except (json.JSONDecodeError, TypeError):
                 pass
 
@@ -556,6 +570,8 @@ class SessionManager:
                 requested_provider=requested_provider,
                 base_url=restored_base_url,
                 api_mode=restored_api_mode,
+                reasoning_effort=reasoning_effort,
+                fast=fast,
             )
         except Exception:
             logger.warning("Failed to recreate agent for ACP session %s", session_id, exc_info=True)
@@ -567,6 +583,8 @@ class SessionManager:
             cwd=cwd,
             model=model or getattr(agent, "model", "") or "",
             history=history,
+            reasoning_effort=reasoning_effort,
+            fast=fast,
             cancel_event=threading.Event(),
         )
         with self._lock:
@@ -597,6 +615,8 @@ class SessionManager:
         requested_provider: str | None = None,
         base_url: str | None = None,
         api_mode: str | None = None,
+        reasoning_effort: str = "default",
+        fast: bool = False,
     ):
         if self._agent_factory is not None:
             return self._agent_factory()
@@ -632,6 +652,20 @@ class SessionManager:
             "session_db": self._get_db(),
             "model": model or default_model,
         }
+
+        effective_model = str(model or default_model or "")
+        normalized_effort = str(reasoning_effort or "default").strip().lower()
+        if normalized_effort != "default":
+            from hermes_constants import parse_reasoning_effort
+
+            reasoning_config = parse_reasoning_effort(normalized_effort)
+            if reasoning_config is not None:
+                kwargs["reasoning_config"] = reasoning_config
+        if fast:
+            from hermes_cli.models import model_supports_fast_mode
+
+            if model_supports_fast_mode(effective_model):
+                kwargs["service_tier"] = "priority"
 
         try:
             runtime = resolve_runtime_provider(requested=requested_provider or config_provider)

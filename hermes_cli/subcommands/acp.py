@@ -31,6 +31,11 @@ def build_acp_parser(subparsers, *, cmd_acp: Callable) -> None:
         help="Verify ACP dependencies and adapter imports, then exit",
     )
     acp_parser.add_argument(
+        "--models-json",
+        action="store_true",
+        help="Print the ACP model catalog with capabilities as JSON, then exit",
+    )
+    acp_parser.add_argument(
         "--setup",
         action="store_true",
         help="Run interactive Hermes provider/model setup for ACP terminal auth",

@@ -11054,6 +11054,8 @@ def cmd_acp(args):
             acp_argv.append("--version")
         if getattr(args, "check", False):
             acp_argv.append("--check")
+        if getattr(args, "models_json", False):
+            acp_argv.append("--models-json")
         if getattr(args, "setup", False):
             acp_argv.append("--setup")
         if getattr(args, "setup_browser", False):
