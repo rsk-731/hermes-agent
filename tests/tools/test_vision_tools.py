@@ -873,7 +873,7 @@ class TestVisionCpuBurstCap:
         def resolve(host_cpus, env_value=None):
             with (
                 patch.dict(os.environ, {}, clear=False),
-                patch("tools.vision_tools._detect_host_cpus", return_value=host_cpus),
+                patch.object(vt, "_detect_host_cpus", return_value=host_cpus),
                 patch("hermes_cli.config.load_config", side_effect=Exception),
             ):
                 if env_value is None:
